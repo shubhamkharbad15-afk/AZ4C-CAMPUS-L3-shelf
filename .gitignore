@@ -1,0 +1,9 @@
+data/shelves/
+__pycache__/
+.pytest_cache/
+runs/
+*.pyc
+.venv/
+venv/
+results_*.txt
+yolov8n.pt
