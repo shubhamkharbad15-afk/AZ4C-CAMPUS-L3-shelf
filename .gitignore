@@ -7,3 +7,5 @@ runs/
 venv/
 results_*.txt
 yolov8n.pt
+*.cache
+last.pt

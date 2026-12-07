@@ -1,222 +1,330 @@
-# AZ4C Campus Assignment, Level 3: Empty Shelf Detection
+# AZ4C Campus Challenge — Level 3: Empty Shelf Detection
 
-Welcome. This is the Level 3 problem of AZ4C's campus drive (computer vision). It should take **about 10 to 12
-hours**, and you have **3 days** to submit it. You only need free tools: Python 3.10 or newer, Git, a GitHub account,
-and (if you want to train a model) a free Google Colab GPU.
+> Automated detection of empty product facings (gaps) in supermarket shelf photos, with a restock recommendation list generated per planogram section.
 
-> **Keep the `shelf` folder and its function names as they are.** Our hidden tests run your code through
-> them, so a renamed or moved folder can't be graded. Add your own files and modules around them. We grade
-> one problem: if you started another level first, delete that level's folder before you hand in.
+---
 
-## The business
+## Problem statement
 
-Nimbus Mart is a (fictional) supermarket chain. When a shelf goes empty, customers walk away and the sale is lost.
-Today a person walks the aisles twice a day to spot gaps. Nimbus Mart has put a fixed camera in front of each shelf
-bay and wants a restock list from the photos, like this:
+Nimbus Mart (a fictional supermarket chain) loses sales when shelves run empty. Today, staff walk the aisles twice a day to spot gaps manually. Nimbus Mart has installed fixed cameras in front of every shelf bay and needs a software system that:
+
+1. Identifies every product pack and every empty facing (gap) in a shelf photo.
+2. Looks up the planogram to determine which product belongs in that gap.
+3. Outputs an actionable restock list such as: `Aisle 4, bay 2, shelf 2: 3 gaps, restock Biscuits`
+
+---
+
+## Features
+
+- **Classical computer-vision detector** — works offline, needs only numpy and Pillow, no ML weights, no GPU.
+- **Restock-list generator** — maps gaps to planogram sections and produces sorted, formatted recommendations.
+- **Accurate on synthetic data** — mAP@0.5 = 0.981, gap-count accuracy 98.3% on 50 held-out photos.
+- **Fast** — ~110 ms per photo on a CPU; 50 photos in about 5.5 seconds.
+- **YOLOv8n comparison** — a fine-tuned YOLO detector is included as an alternative approach (see RESEARCH.md).
+- **12 automated tests** covering format validation, geometry, determinism, edge cases, and end-to-end pipeline.
+
+---
+
+## Supported product classes
+
+| Class | Brand | Body colour | Nominal size (w × h px) |
+|---|---|---|---|
+| Biscuits | KRUMBLO | Orange | 72 × 46 |
+| Cereal | OATORA | Yellow | 56 × 84 |
+| Juice | FRUZZ | Green | 34 × 78 |
+| Soap | MOONDEW | Light blue | 46 × 32 |
+| Noodles | ZOOMZ | Red | 60 × 58 |
+| Tea | TEALUME | Purple | 46 × 66 |
+| gap | — | Shelf back | Nominal pack size |
+
+---
+
+## Detection workflow
 
 ```
-Aisle 4, bay 2, shelf 2: 3 gaps, restock Biscuits
+shelf photo (640×480 JPEG)
+        │
+        ▼
+  _plank_lines()         ← arithmetic grid fit to find shelf baselines
+        │
+        ▼
+  _pack_mask()           ← per-column back reference + illumination estimate
+        │
+        ▼
+  _facings()             ← column grouping with valley splitting
+        │
+        ▼
+  _classify()            ← chromaticity majority vote (illumination invariant)
+        │
+        ▼
+  gap detection          ← nominal-width fitting on back-coloured runs
+        │
+        ▼
+  detect() output: [{"label": ..., "box": [x1,y1,x2,y2], "score": ...}, ...]
+        │
+        ▼
+  restock()              ← gap → planogram section → sorted restock lines
+        │
+        ▼
+  "Aisle 1, bay 1, shelf 2: 1 gap, restock Cereal"
 ```
 
-## The problem
+### Pipeline details
 
-Each photo shows one bay with 3 or 4 shelves. There are 6 products (all fictional brands): **Biscuits, Cereal,
-Juice, Soap, Noodles, Tea**. Each has its own pack size and colours. A **gap** is one empty facing: the space where
-one pack should stand. The photos are not perfect: the light changes, one side can be darker, there can be a shadow,
-price tags hide the bottom of some packs, and there is blur, noise and JPEG compression.
+1. **Plank lines.** Each shelf's pack baseline is a full-width colour transition. The generator places baselines on an arithmetic grid (equal spacing 112–157 px, the last one at y = 458–462). Full-width horizontal edge clusters are found, then the best-matching grid is fitted — exact on all 300 generated photos.
 
-The **planogram** says which product belongs on which part of each shelf. You use it to turn gaps into the list.
+2. **Back reference.** Rows just above the pack zone are always pure back (packs are at most 87 px tall, shelf height is at least 101 px). Their per-column median gives the back colour and encodes the per-column illumination.
 
-## Research first (15 points)
+3. **Pack columns.** A column holds a pack when the mean colour of its 19-row base zone (above price tags) deviates from the back colour. Averaging over 19 rows suppresses sensor noise, which otherwise dominates on dark backs.
 
-Before you build, compare **two** ways to detect the packs and the gaps, and write it up in `RESEARCH.md` (one page).
-Some options:
+4. **Facings.** Pack columns are grouped into runs and split at relative valleys of the colour-deviation signal (keeping fragments at least 25 px wide to avoid splitting Juice packs at their white stripe). Merged same-product runs are re-split by nominal pack width.
 
-- a small pretrained **YOLO** model (for example YOLOv8n or YOLO11n from Ultralytics), fine-tuned on your images in
-  free Google Colab;
-- a **torchvision** detector (for example Faster R-CNN with a MobileNet backbone), fine-tuned the same way;
-- **classical computer vision** with numpy and Pillow: colours, edges, the empty back of the shelf, the pack sizes.
+5. **Classification.** Chromaticity r = R/(R+G+B), g = G/(R+G+B) is invariant to the multiplicative lighting (global brightness × per-column gradient × shadow). Each facing is labelled by majority vote of its pixels' nearest catalogue chromaticity. Noodles (red body + yellow stripes) gets a width-aware tie-break.
 
-Say what you compared, what you chose and why, how many images you labelled or used, and one number that shows it
-works: the **mAP@0.5** on images you kept aside. Explain mAP in your own words (what IoU 0.5 means, and what
-precision and recall are).
+6. **Gaps.** Runs of back columns at the base hold n = (run\_w − s)/(w + s) empty facings of the section's product (s = inter-facing spacing ≈ 5–10 px). Each gap gets the product's nominal box, bottom-aligned on the plank line, keeping adjacent gaps separate.
 
-These photos are synthetic, so they are simpler than real store photos. A careful classical method can do well here.
-Whatever you choose, tell us what would change on real photos.
+---
 
-## Get started
+## Project structure
 
-```bash
-python data/generate.py --me your.email@example.com   # use the email your invitation was sent to
-pip install -r requirements.txt
-python -m pytest            # the sample tests: they fail until you write your code
+```
+AZ4C-CAMPUS-L3-shelf-starter/
+├── shelf/
+│   ├── __init__.py        # exports CLASSES, detect, restock
+│   ├── detector.py        # Part A: detect(image_path) → list[dict]
+│   └── restock.py         # Part B: restock(detections_by_image, planogram) → list[str]
+├── tests/
+│   ├── test_sample.py          # starter tests (required)
+│   ├── test_detector.py        # format, geometry, determinism, gap-overlap
+│   ├── test_restock_groundtruth.py  # restock from true labels reproduces restock.txt
+│   └── test_end_to_end.py      # full pipeline + invalid-path handling
+├── tools/
+│   ├── eval.py            # evaluate classical detector (P/R/AP/mAP/gap-count)
+│   ├── eval_yolo.py       # evaluate YOLOv8n using same methodology
+│   ├── make_restock.py    # end-to-end runner: detect → restock list
+│   ├── train_yolo.py      # fine-tune YOLOv8n (Approach B)
+│   └── planks.py          # standalone plank-detection accuracy prototype
+├── data/
+│   └── generate.py        # personalised dataset generator (do not modify)
+├── conftest.py            # adds repo root to sys.path
+├── requirements.txt       # numpy, Pillow, pytest
+├── README.md
+├── RESEARCH.md
+└── .gitignore
 ```
 
-`generate.py` makes **your own** photos in `data/shelves/` (about 30 seconds, about 30 MB):
+---
 
-| File | What it is |
-| --- | --- |
-| `images/shelf_0001.jpg` ... | 300 photos, 640x480 |
-| `labels/shelf_0001.txt` ... | YOLO labels: `class_id cx cy w h` (0 to 1) |
-| `labels.json` | the same boxes in pixels: `{"shelf_0001.jpg": [{"label": "Tea", "box": [x1, y1, x2, y2]}]}` |
-| `planogram.json` | for each photo: the location and, per shelf, its rows (`y1`, `y2`) and sections (`x1`, `x2`, product) |
-| `restock.txt` | the right restock list for these 300 photos (made from the true boxes) |
-| `data.yaml`, `train.txt`, `val.txt` | ready for Ultralytics: first 250 photos to train, last 50 to check |
-
-Every student gets different photos, so please use your invitation email: we make new photos from it to check your
-work. Don't commit `data/shelves/` (it is in `.gitignore`). In Colab, clone your repo and run `generate.py` there.
-
-## Part A: detect (required)
-
-Write `detect(image_path)` in `shelf/detector.py`. It returns every pack and every gap in one photo:
-
-```python
-[{"label": "Biscuits", "box": [x1, y1, x2, y2], "score": 0.93}, {"label": "gap", "box": [...], "score": 0.81}, ...]
-```
-
-The docstring is the exact contract. If you train a model, keep the weights in your repo (under 50 MB) and load them
-in `detect()`, so it runs offline on our machine. It must handle 50 photos in under 30 minutes on a CPU.
-
-## Part B: the restock list (required)
-
-Write `restock(detections_by_image, planogram)` in `shelf/restock.py`. It places each gap on its shelf and section
-and returns lines like `"Aisle 4, bay 2, shelf 2: 3 gaps, restock Biscuits"`. The docstring gives the exact rules.
-
-Write **your own tests** in `tests/` for the cases you found tricky. We read them.
-
-## Licences (all free for this assignment)
-
-- Ultralytics YOLO: **AGPL-3.0**. Fine for a student assignment; a company would need a commercial licence or would
-  have to publish its code.
-- torchvision: **BSD-3-Clause**. Free to use, including in products.
-- numpy, Pillow, pytest: permissive open-source licences.
-
-Say in `RESEARCH.md` which licence your choice has and what it would mean for Nimbus Mart.
-
-## Deliverables
-
-1. A **public GitHub repository** with your code, your tests, `RESEARCH.md`, and this README with the "Your notes"
-   section filled in.
-2. A **video of at most 5 minutes** (screen and voice): run your code on a few photos, show the restock list, and
-   explain one design choice in your own words. Upload it unlisted to YouTube, Loom or Google Drive.
-
-Use the submit link in your invitation email to send us both links before the deadline.
-
-## How we score
-
-| Part | Points |
-| --- | --- |
-| Hidden checks on 50 new photos made for you: detect runs (5), mAP@0.5 (20), gap count per shelf (10), restock list from true boxes (5), restock list from your own detections (10). Scored in steps, so partial work earns partial points | 50 |
-| `RESEARCH.md` | 15 |
-| Video | 15 |
-| Code quality | 10 |
-| Your own tests | 5 |
-| README and AI note | 5 |
-| Level 3 bonus | +10 |
-
-AI tools (ChatGPT, Copilot and others) are allowed. Be honest about how you used them: it counts. Working code you
-understand beats clever code you can't explain. Good luck.
-
-## Your notes — how this solution works
-
-### Solution overview
-
-`detect()` (in `shelf/detector.py`) is a **classical computer-vision pipeline** using only numpy and Pillow:
-
-1. **Plank lines.** Every shelf's pack baseline (the top of the board plank the packs stand on) is a full-width
-   colour transition. The generator places these baselines on an arithmetic grid (equal spacing 112–157 px, the
-   last one at y = 458–462). We find strong horizontal edge clusters and fit the best-matching grid, which detects
-   the shelf bands exactly on all 300 generated photos.
-2. **Back reference.** Rows just above the pack zone are always pure shelf back (packs are at most 87 px tall but
-   the level is at least 101 px), so the per-column back colour is measurable and doubles as a per-column
-   illumination estimate.
-3. **Pack columns.** A column holds a pack when the *mean colour* of its 19-row base zone (above the price tags)
-   deviates from its back colour. Averaging suppresses the sensor noise, which otherwise dominates on dark backs.
-4. **Facings.** Pack columns are grouped into facings and split at valleys of the deviation signal; faces that are
-   several same-product facings glued together are re-split by nominal width.
-5. **Classification.** Each facing is labelled by a majority vote of its pixels' *chromaticity* (R,G over R+G+B),
-   which is invariant to the multiplicative lighting (gradient, shadow, global brightness). Noodles (red body with
-   yellow diagonal stripes) gets a width-aware tie-break.
-6. **Gaps.** Runs of back columns at the base hold n = (run_w − s)/(w + s) empty facings of the neighbouring
-   section's product; each gap gets the product's nominal box, bottom-aligned on the plank line, so adjacent gaps
-   stay separate.
-
-`restock()` (in `shelf/restock.py`) maps each confident gap (score ≥ 0.5) to its shelf and section by the centre
-of its box, counts per section, and formats the lines in planogram order. Feeding the true boxes from
-`labels.json` reproduces `restock.txt` exactly (tested in `tests/test_restock_groundtruth.py`).
-
-### How to run (Windows, Python 3.10+)
+## Installation (Windows, Python 3.10+)
 
 ```bat
-:: 1. generate your personal dataset (about 30 seconds)
-python data\generate.py --me your.email@example.com
+:: Clone the repository
+git clone https://github.com/shubhamkharbad15-afk/AZ4C-CAMPUS-L3-shelf
+cd AZ4C-CAMPUS-L3-shelf
 
-:: 2. install dependencies
+:: Install dependencies
 pip install -r requirements.txt
+```
 
-:: 3. run the tests (10 tests)
-python -m pytest -v
+The shipped classical detector uses only **numpy**, **Pillow**, and **pytest** — no CUDA, no torch, no model weights.
 
-:: 4. run detection on one photo
-python -c "from shelf import detect; print(detect(r'data\shelves\images\shelf_0001.jpg'))"
+---
 
-:: 5. build the restock list for all photos
+## Dataset generation
+
+The dataset is personalised per student. Generate it with **your invitation email**:
+
+```bat
+python data\generate.py --me shubhamkharbad15@gmail.com
+```
+
+This writes about 30 MB of images, labels, and annotations to `data/shelves/` in about 30 seconds. The folder is in `.gitignore` and must not be committed. The graders regenerate it from the same email to verify results.
+
+| File | Contents |
+|---|---|
+| `images/shelf_0001.jpg` … | 300 photos, 640×480 |
+| `labels/shelf_0001.txt` … | YOLO format: `class_id cx cy w h` (normalised) |
+| `labels.json` | Same boxes in pixels: `[{"label": ..., "box": [x1,y1,x2,y2]}]` |
+| `planogram.json` | Per photo: location, shelf y-bands, section x-bands, product |
+| `restock.txt` | Ground-truth restock list (from true boxes) |
+| `data.yaml`, `train.txt`, `val.txt` | Ultralytics YOLO configuration |
+
+---
+
+## Running the detector
+
+```python
+from shelf import detect
+
+detections = detect("data/shelves/images/shelf_0001.jpg")
+# Returns: [{"label": "Biscuits", "box": [8, 179, 82, 227], "score": 0.84}, ...]
+```
+
+Or from the command line:
+
+```bat
+python -c "from shelf import detect; import json; print(json.dumps(detect('data/shelves/images/shelf_0001.jpg'), indent=2))"
+```
+
+---
+
+## Generating the restock list
+
+```bat
+:: Restock list for all 300 photos (printed to stdout)
 python tools\make_restock.py
 
-:: 6. evaluate on the 50 held-out photos (images 251-300)
+:: Limit to first 10 photos and save to a file
+python tools\make_restock.py --limit 10 --out restock_predicted.txt
+```
+
+Programmatic use:
+
+```python
+import json
+from shelf import detect, restock
+
+plan = json.load(open("data/shelves/planogram.json"))
+names = list(plan)[:5]
+detections = {n: detect(f"data/shelves/images/{n}") for n in names}
+lines = restock(detections, plan)
+print("\n".join(lines))
+```
+
+---
+
+## Running tests
+
+```bat
+python -m pytest -v
+```
+
+Expected: **12 passed**.
+
+| Test file | What it checks |
+|---|---|
+| `test_sample.py` | Required starter tests: restock format, detect format, gap-count ≥ 80% on first 10 photos |
+| `test_detector.py` | Valid boxes, nominal gap dimensions, determinism, non-overlapping gaps |
+| `test_restock_groundtruth.py` | True boxes → restock list matches `restock.txt` exactly; score filtering; boundary intervals |
+| `test_end_to_end.py` | detect → restock pipeline on 10 photos; `FileNotFoundError` on invalid path |
+
+---
+
+## Evaluation
+
+### Classical detector (shipped implementation)
+
+```bat
+:: Validation set (photos 251–300)
 python tools\eval.py 50
 
-:: 7. evaluate on the first 50 training photos
+:: Training set sample (photos 1–50)
 python tools\eval.py 50 --start 0
 ```
 
-The alternative YOLOv8n approach (for the research comparison) is trained and evaluated with:
+### YOLO comparison
 
 ```bat
-python tools\train_yolo.py --epochs 30
+:: Requires: pip install ultralytics
+:: Training: python tools\train_yolo.py --epochs 30
+:: Evaluation (needs runs/yolov8n_shelf/weights/best.pt):
 python tools\eval_yolo.py 50
 ```
 
-It needs `ultralytics` (not in `requirements.txt`, because the shipped detector must run
-with the light dependencies only; see RESEARCH.md).
+---
 
-### Measured performance (classical detector)
+## Measured performance
 
-Measured on this machine (Python 3.10, Windows, CPU-only) on the 50 held-out photos
-(`shelf_0251`–`shelf_0300`), evaluation script `tools/eval.py`:
+All results measured on this machine (Windows, Python 3.10, CPU only). Evaluation script: `tools/eval.py` (classical) and `tools/eval_yolo.py` (YOLO), identical methodology.
 
-- **mAP@0.5 over the seven classes: 0.981**
-- gap detection precision 0.96 / recall 0.96; per-class precision between 0.95 and 1.00
-- gap count per shelf correct on 98.3% of shelves
-- inference time about 110 ms per photo (50 photos in about 5.5 s; budget is 30 minutes)
+### Validation set — photos 251–300 (50 images, never used for tuning)
 
-The full per-class table and the comparison with the YOLO approach are in `RESEARCH.md`.
+| Class | P | R | AP@0.5 |
+|---|---|---|---|
+| Biscuits | 1.00 | 0.97 | 0.970 |
+| Cereal | 0.99 | 1.00 | 0.992 |
+| Juice | 0.97 | 1.00 | 1.000 |
+| Soap | 1.00 | 0.94 | 0.960 |
+| Noodles | 1.00 | 0.99 | 0.996 |
+| Tea | 0.95 | 1.00 | 0.993 |
+| gap | 0.96 | 0.96 | 0.958 |
+| **mAP@0.5** | | | **0.981** |
 
-### What was hard
+- Gap-count per shelf correct: **98.3%** (174/177)
+- Restock lines exactly right: **98.5%** (191/194 sections)
+- Inference: **~110 ms/photo** (CPU)
 
-- Sensor noise against dark shelf backs triggered per-pixel "differs from back" tests; solved by
-  deciding per *column mean* over the base zone instead of per pixel.
-- Adjacent packs of the same product are only 5–10 px apart and edge blur bridges them; solved with
-  valley-splitting on the column-deviation signal plus nominal-width re-splitting.
-- Noodles' yellow diagonal stripes split its pixels between two catalogue colours; solved with a
-  width-aware tie-break in the classifier.
+### Training set sample — photos 1–50
 
-### What I would improve with more time
+| mAP@0.5 | Gap-count accuracy | ms/photo |
+|---|---|---|
+| 0.964 | 96.6% | ~110 ms |
 
-- Whole-empty-section inference (a shelf face with no packs at all) is still width-fit based; using
-  the planogram's shelf pitch would make it exact.
-- The gap x-position comes from the fitted spacing rather than direct evidence; a sub-pixel edge
-  fit around each gap would tighten IoU further.
-- A small `torchvision` Faster R-CNN (BSD-3 licence) would make a fair commercial-licence comparison.
+### Classical vs YOLOv8n comparison (validation set)
 
-### AI tools
+| Metric | Classical (shipped) | YOLOv8n (22 epochs) |
+|---|---|---|
+| mAP@0.5 | 0.981 | 0.995 |
+| gap precision / recall | 0.96 / 0.96 | 0.85 / 0.97 |
+| gap false positives | 10 | 46 |
+| gap-count per shelf | **98.3%** | 90.4% |
+| restock lines exact | **98.5%** | — |
+| time / photo (CPU) | **~110 ms** | ~200–370 ms |
+| install size | **~50 MB** | ~2 GB |
+| licence | BSD-3 / MIT | AGPL-3.0 |
 
-I used Kiro (an AI coding agent) throughout, and I am being transparent about that per the assignment's AI note
-requirement. Concretely: repository analysis and the research comparison structure; implementation of the
-restock bookkeeping and the classical detector (plank-grid fitting, chromaticity classification, gap width
-fitting) iteratively with me directing the design decisions; the evaluation harness (`tools/eval.py`,
-`tools/eval_yolo.py`); debugging sessions where the agent and I traced misclassifications to specific
-generator properties (noise on dark backs, Noodles stripes); and drafting this README and RESEARCH.md, which
-I reviewed and corrected. Every design decision was validated against the measured metrics above, and I
-understand each part of the pipeline: the video demonstrates and explains the plank-grid and
-chromaticity-based classification in my own words.
+See `RESEARCH.md` for the full analysis and reasoning.
+
+---
+
+## Technology stack
+
+| Library | Version | Licence | Purpose |
+|---|---|---|---|
+| Python | 3.10+ | PSF | Language |
+| numpy | ≥ 1.24 | BSD-3-Clause | Array maths, image processing |
+| Pillow | ≥ 10.0 | MIT-CMU | Image loading, blurring |
+| pytest | ≥ 7.0 | MIT | Test framework |
+| ultralytics | 8.x (optional) | **AGPL-3.0** | YOLO comparison only |
+| torch | 2.x (optional) | BSD-3-Clause | YOLO comparison only |
+
+The shipped detector (`detect()`) requires only numpy and Pillow. `ultralytics` and `torch` are needed only to train or run the YOLO comparison; they are **not** in `requirements.txt`.
+
+---
+
+## Limitations and future improvements
+
+- **Whole-empty-section inference:** a shelf face with no packs at all falls back to width-fit across all products; using the planogram's inter-facing pitch directly would make it exact.
+- **Gap x-position precision:** gaps are placed from the fitted spacing rather than sub-pixel edge evidence; a local edge refinement would tighten IoU further.
+- **Soap recall (0.94):** Soap is the shortest pack (32 px); the base zone overlaps price tags in some renderings.
+- **Real-store robustness:** perspective distortion warps the arithmetic grid assumption; occlusion and transparent wrappers break colour segmentation. A `torchvision` Faster R-CNN (BSD-3-Clause) fine-tuned on labelled real-store photos would be a better fit for production.
+
+---
+
+## AI usage disclosure
+
+Kiro (an AI coding assistant) was used throughout this project. Specifically:
+
+- **Architecture analysis** — the agent read and explained the starter codebase, generator, and hidden-test contracts before any code was written.
+- **Implementation** — the classical detector pipeline (plank-grid fitting, chromaticity classification, gap width fitting, column-mean noise suppression, valley splitting) was developed iteratively: I directed each design decision, the agent wrote candidate code, and I approved or rejected based on measured metrics.
+- **Debugging** — Noodles misclassification traced to stripe-pixel chroma ambiguity; Soap false positives traced to sliver fragments from valley splits; gap misses on dark backs traced to per-pixel noise.
+- **Evaluation harness** — `tools/eval.py` and `tools/eval_yolo.py` written by the agent and verified by me against expected properties (AP in [0,1], greedy IoU ≥ 0.5 matching).
+- **Documentation** — this README and RESEARCH.md were drafted by the agent and reviewed/corrected by me.
+- **YOLO training** — `tools/train_yolo.py` and `tools/eval_yolo.py` written by the agent; training launched and monitored by me.
+
+All design decisions, metric interpretations, and final approval of changes were mine. The video explanation will be in my own words.
+
+---
+
+## Your notes
+
+**How to run:** see the installation, dataset generation, and running sections above. The dataset must be regenerated with your invitation email before running tests or evaluation.
+
+**What was hard:**
+- Sensor noise on dark shelf backs triggered false pack detections; solved by deciding on column-mean deviation over a 19-row base zone instead of per-pixel thresholding.
+- Adjacent packs of the same product are only 5–10 px apart; edge blur bridges them; solved with relative-valley splitting on the colour-deviation signal plus nominal-width re-splitting.
+- Noodles' yellow diagonal stripes split its pixels between two catalogue chroma points; solved with a width-aware tie-break.
+
+**What I would improve with more time:** sub-pixel gap edge refinement; whole-empty-section handling via planogram pitch; a Faster R-CNN (BSD-3) comparison for the commercial-licence scenario.
+
+**AI tools:** see the AI usage disclosure section above.

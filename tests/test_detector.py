@@ -14,11 +14,6 @@ def names():
     return [f"shelf_{i:04d}.jpg" for i in (1, 51, 101, 151, 201, 251)]
 
 
-@pytest.fixture(scope="module")
-def names():
-    return [f"shelf_{i:04d}.jpg" for i in (1, 51, 101, 151, 201, 251)]
-
-
 def test_output_format_and_geometry(names):
     for n in names:
         for d in detect(DATA / "images" / n):
